@@ -11,6 +11,7 @@
     "test": "node --test \"test/*.test.js\"",
     "build": "node scripts/build.js",
     "fonts": "python scripts/build-font.py",
+    "favicon": "node scripts/build-favicon.mjs",
     "dev": "npm run build && wrangler dev",
     "deploy": "npm run build && wrangler deploy"
   },

@@ -1,19 +1,44 @@
-// Integration tests: run the real Worker with a stubbed upstream.
-// node --test with the .woff2 loader registered in test/loader.mjs
+// Integration tests: run the real Worker with a stubbed upstream and an
+// in-memory edge cache (`caches.default`) so every production branch is tested.
 
-import { describe, it, before, after } from 'node:test';
+import { describe, it, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { register } from 'node:module';
 
-register('./woff2-loader.mjs', import.meta.url);
+register('./asset-loader.mjs', import.meta.url);
+
+// In-memory Cache API mock mimicking Cloudflare Workers `caches.default`
+// (persisting serialized bytes rather than live tee'd ReadableStreams).
+const cacheStore = new Map();
+globalThis.caches = {
+  default: {
+    async match(req) {
+      const key = typeof req === 'string' ? req : req.url;
+      const entry = cacheStore.get(key);
+      if (!entry) return undefined;
+      return new Response(entry.body.slice(0), {
+        status: entry.status,
+        headers: new Headers(entry.headers),
+      });
+    },
+    async put(req, res) {
+      const key = typeof req === 'string' ? req : req.url;
+      const body = await res.arrayBuffer();
+      cacheStore.set(key, {
+        status: res.status,
+        headers: [...res.headers.entries()],
+        body,
+      });
+    },
+  },
+};
 
 const realFetch = globalThis.fetch;
 let calls = [];
 let upstreamHandler = () => new Response('default', { status: 200 });
 
-globalThis.fetch = async (input, init) => {
+globalThis.fetch = async (input, init = {}) => {
   const url = typeof input === 'string' ? input : input.url;
-  // data: URLs (font inlining) go to the real fetch.
   if (url.startsWith('data:')) return realFetch(input, init);
   calls.push({ url, init });
   return upstreamHandler(url, init);
@@ -22,52 +47,112 @@ globalThis.fetch = async (input, init) => {
 const worker = (await import('../worker.js')).default;
 
 const ENV = {};
-const CTX = { waitUntil(promise) { promise.catch(() => {}); } };
+const pending = [];
+const CTX = {
+  waitUntil(promise) {
+    pending.push(Promise.resolve(promise).catch(() => {}));
+  },
+};
 
-async function call(path, init = {}) {
-  calls = [];
-  return worker.fetch(new Request(`https://relay.example${path}`, init), ENV, CTX);
+async function flushWaitUntil() {
+  await Promise.all(pending.splice(0));
 }
 
-function json(body, headers = {}) {
+async function call(path, init = {}, env = ENV) {
+  calls = [];
+  const res = await worker.fetch(new Request(`https://relay.example${path}`, init), env, CTX);
+  await flushWaitUntil();
+  return res;
+}
+
+function json(body, headers = {}, status = 200) {
   return new Response(JSON.stringify(body), {
-    status: 200,
+    status,
     headers: { 'content-type': 'application/json', ...headers },
   });
 }
 
-describe('routing', () => {
-  it('serves the homepage with an inlined font and no external requests', async () => {
+beforeEach(() => {
+  cacheStore.clear();
+  calls = [];
+  upstreamHandler = () => new Response('default', { status: 200 });
+});
+
+describe('routing & static assets', () => {
+  it('serves the homepage with inlined display font, favicon links, and ETag 304', async () => {
     const res = await call('/');
     const html = await res.text();
     assert.equal(res.status, 200);
     assert.match(html, /粘贴一个 GitHub 地址/);
     assert.match(html, /@font-face/);
     assert.match(html, /data:font\/woff2;base64,/);
+    assert.match(html, /<link rel="icon" href="\/favicon\.ico"/);
+    assert.match(html, /<link rel="icon" href="\/favicon\.svg"/);
+    assert.match(html, /API 120 秒/);
+    assert.match(html, /gist\.github\.com/);
     assert.doesNotMatch(html, /fonts\.googleapis|fonts\.gstatic|cdn\.jsdelivr/);
     assert.match(res.headers.get('content-security-policy'), /default-src 'none'/);
+    assert.match(res.headers.get('content-security-policy'), /img-src 'self' data:/);
     assert.equal(calls.length, 0);
+
+    const etag = res.headers.get('etag');
+    assert.ok(etag);
+    const cached = await call('/', { headers: { 'if-none-match': etag } });
+    assert.equal(cached.status, 304);
+    assert.equal(await cached.text(), '');
   });
 
-  it('answers HEAD on the homepage without a body', async () => {
+  it('answers HEAD on the homepage with matching security/cache headers and no body', async () => {
     const res = await call('/', { method: 'HEAD' });
     assert.equal(res.status, 200);
     assert.equal(await res.text(), '');
+    assert.match(res.headers.get('content-security-policy'), /default-src 'none'/);
+    assert.ok(res.headers.get('cache-control'));
+    assert.ok(res.headers.get('etag'));
   });
 
-  it('serves an inline favicon', async () => {
-    const res = await call('/favicon.ico');
-    assert.equal(res.status, 200);
-    assert.match(res.headers.get('content-type'), /image\/svg\+xml/);
+  it('serves a real binary ICO on /favicon.ico and SVG on /favicon.svg', async () => {
+    const ico = await call('/favicon.ico');
+    assert.equal(ico.status, 200);
+    assert.equal(ico.headers.get('content-type'), 'image/x-icon');
+    const bytes = new Uint8Array(await ico.arrayBuffer());
+    assert.equal(bytes[0], 0);
+    assert.equal(bytes[1], 0);
+    assert.equal(bytes[2], 1);
+    assert.equal(bytes[3], 0);
+    assert.equal(bytes[4], 2); // 16x16 + 32x32
+
+    const ico304 = await call('/favicon.ico', {
+      headers: { 'if-none-match': ico.headers.get('etag') },
+    });
+    assert.equal(ico304.status, 304);
+
+    const svg = await call('/favicon.svg');
+    assert.equal(svg.status, 200);
+    assert.match(svg.headers.get('content-type'), /image\/svg\+xml/);
+    assert.match(await svg.text(), /<svg/);
   });
 
-  it('redirects ?q= to the proxied path', async () => {
-    const res = await call('/?q=https://github.com/o/r/releases/download/v1/app.zip');
+  it('redirects /?q= to the proxied path and rejects bare host without path', async () => {
+    const res = await call('/?q=https://github.com/o/r/releases/download/v1.0.0/app.zip');
     assert.equal(res.status, 301);
     assert.equal(
       res.headers.get('location'),
-      'https://relay.example/https://github.com/o/r/releases/download/v1/app.zip',
+      'https://relay.example/https://github.com/o/r/releases/download/v1.0.0/app.zip',
     );
+
+    const bad = await call('/?q=https://github.com');
+    assert.equal(bad.status, 400);
+    assert.match(await bad.text(), /完整的文件或仓库路径/);
+  });
+
+  it('does NOT hijack ?q= on proxy paths such as GitHub Search API', async () => {
+    upstreamHandler = () => json({ total_count: 1, items: [] });
+    const res = await call('/api/search/repositories?q=cloudflare');
+    assert.equal(res.status, 200);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].url, 'https://api.github.com/search/repositories?q=cloudflare');
+    assert.equal(JSON.parse(await res.text()).total_count, 1);
   });
 
   it('explains an unsupported host instead of a blank 400', async () => {
@@ -77,9 +162,30 @@ describe('routing', () => {
     assert.match(text, /这个路径不是代理地址/);
     assert.equal(calls.length, 0);
   });
+
+  it('preserves genuine upstream GET 400 responses verbatim', async () => {
+    upstreamHandler = () => json({ message: 'Validation Failed' }, {}, 400);
+    const res = await call('/api/repos/o/r?bad=1');
+    assert.equal(res.status, 400);
+    assert.equal(JSON.parse(await res.text()).message, 'Validation Failed');
+    assert.equal(res.headers.get('cache-control'), 'no-store');
+  });
+
+  it('returns JSON errors for /api/ routes even without Accept: application/json', async () => {
+    const res = await call('/api/repos/o/r', { method: 'POST', body: '{}' });
+    assert.equal(res.status, 405);
+    assert.match(res.headers.get('content-type'), /application\/json/);
+    assert.equal(JSON.parse(await res.text()).status, 405);
+  });
 });
 
-describe('proxy', () => {
+describe('proxy & redirect security', () => {
+  it('always calls upstream fetch with redirect: manual', async () => {
+    upstreamHandler = () => new Response('ok', { status: 200 });
+    await call('/https://raw.githubusercontent.com/o/r/main/a.js');
+    assert.equal(calls[0].init.redirect, 'manual');
+  });
+
   it('streams an immutable release asset and marks it immutable', async () => {
     upstreamHandler = () =>
       new Response('binary', {
@@ -94,9 +200,19 @@ describe('proxy', () => {
     assert.equal(calls[0].url, 'https://github.com/o/r/releases/download/v1.2.0/app.zip');
   });
 
-  it('never forwards cookies or client IP upstream', async () => {
-    upstreamHandler = () => new Response('ok');
-    await call('/https://raw.githubusercontent.com/o/r/main/a.js', {
+  it('never caches or marks 404/502 error responses immutable', async () => {
+    upstreamHandler = () => new Response('not found', { status: 404 });
+    const r404 = await call('/https://github.com/o/r/releases/download/v1.2.0/missing.zip');
+    assert.equal(r404.status, 404);
+    assert.equal(r404.headers.get('cache-control'), 'no-store');
+    assert.equal(r404.headers.get('x-proxy-cache'), 'BYPASS');
+    assert.equal(cacheStore.size, 0);
+  });
+
+  it('never forwards cookies or client IP upstream and strips set-cookie downstream', async () => {
+    upstreamHandler = () =>
+      new Response('ok', { headers: { 'set-cookie': 'gh_sess=secret; HttpOnly' } });
+    const res = await call('/https://raw.githubusercontent.com/o/r/main/a.js', {
       headers: {
         cookie: 'session=secret',
         'cf-connecting-ip': '203.0.113.9',
@@ -107,17 +223,29 @@ describe('proxy', () => {
     assert.equal(sent.has('cookie'), false);
     assert.equal(sent.has('cf-connecting-ip'), false);
     assert.equal(sent.get('accept-encoding'), 'identity');
+    assert.equal(res.headers.has('set-cookie'), false);
+    assert.equal(cacheStore.size, 0);
   });
 
-  it('rewrites an entry redirect back into the relay', async () => {
+  it('rewrites entry redirects (including relative Location) back into the relay', async () => {
     upstreamHandler = () =>
-      new Response(null, { status: 302, headers: { location: 'https://github.com/o/r/raw/main/a.js' } });
+      new Response(null, { status: 302, headers: { location: '/o/r/raw/main/a.js' } });
     const res = await call('/https://github.com/o/r/blob/main/a.js');
     assert.equal(res.status, 302);
     assert.equal(res.headers.get('location'), '/https://github.com/o/r/raw/main/a.js');
   });
 
-  it('follows a signed asset redirect internally, one round trip for the client', async () => {
+  it('passes foreign redirects through without fetching the foreign host', async () => {
+    upstreamHandler = () =>
+      new Response(null, { status: 302, headers: { location: 'https://evil.example/steal' } });
+    const res = await call('/https://github.com/o/r/releases/download/v1.0.0/x.zip');
+    assert.equal(res.status, 302);
+    assert.equal(res.headers.get('location'), 'https://evil.example/steal');
+    assert.equal(res.headers.get('cache-control'), 'no-store');
+    assert.equal(calls.length, 1);
+  });
+
+  it('follows signed asset redirects internally (preserving HEAD) and catches follow errors', async () => {
     upstreamHandler = (url) => {
       if (url.includes('github.com')) {
         return new Response(null, {
@@ -127,11 +255,33 @@ describe('proxy', () => {
       }
       return new Response('signed-payload', { status: 200, headers: { 'content-type': 'application/octet-stream' } });
     };
-    const res = await call('/https://github.com/o/r/releases/download/v1/a.bin');
+    const res = await call('/https://github.com/o/r/releases/download/v1.2.0/a.bin');
     assert.equal(res.status, 200);
     assert.equal(await res.text(), 'signed-payload');
     assert.equal(res.headers.has('location'), false);
     assert.equal(calls.length, 2);
+    assert.equal(calls[1].init.method, 'GET');
+
+    // HEAD should issue HEAD to the signed asset host too.
+    cacheStore.clear();
+    const headRes = await call('/https://github.com/o/r/releases/download/v1.2.0/a.bin', { method: 'HEAD' });
+    assert.equal(headRes.status, 200);
+    assert.equal(calls[1].init.method, 'HEAD');
+
+    // Failure during followSigned must return 502 instead of throwing uncaught.
+    cacheStore.clear();
+    upstreamHandler = (url) => {
+      if (url.includes('github.com')) {
+        return new Response(null, {
+          status: 302,
+          headers: { location: 'https://release-assets.githubusercontent.com/broken' },
+        });
+      }
+      throw new Error('network down');
+    };
+    const errRes = await call('/https://github.com/o/r/releases/download/v1.2.0/a.bin');
+    assert.equal(errRes.status, 502);
+    assert.equal(errRes.headers.get('cache-control'), 'no-store');
   });
 
   it('refuses to forward credentials to an asset host', async () => {
@@ -142,28 +292,99 @@ describe('proxy', () => {
     assert.equal(calls.length, 0);
   });
 
-  it('allows a token on api.github.com and marks it uncacheable', async () => {
+  it('allows a token on api.github.com (no-store) and caches anonymous api.github.com 120s', async () => {
     upstreamHandler = () => json({ ok: true });
-    const res = await call('/https://api.github.com/repos/o/r', {
+    const authed = await call('/https://api.github.com/repos/o/r', {
       headers: { authorization: 'Bearer token' },
     });
-    assert.equal(res.status, 200);
+    assert.equal(authed.status, 200);
     assert.equal(new Headers(calls[0].init.headers).get('authorization'), 'Bearer token');
-    assert.match(res.headers.get('cache-control'), /no-store/);
-  });
+    assert.equal(authed.headers.get('cache-control'), 'no-store');
+    assert.equal(cacheStore.size, 0);
 
-  it('rejects a non-git POST', async () => {
-    const res = await call('/https://github.com/o/r/git-receive-pack', { method: 'POST', body: 'x' });
-    assert.equal(res.status, 405);
+    const anon = await call('/api/repos/o/r');
+    assert.equal(anon.status, 200);
+    assert.match(anon.headers.get('cache-control'), /s-maxage=120/);
+    assert.equal(anon.headers.get('x-proxy-rule'), 'api');
+    assert.equal(anon.headers.get('x-proxy-cache'), 'MISS');
+
+    const anonHit = await call('/https://api.github.com/repos/o/r');
+    assert.equal(anonHit.headers.get('x-proxy-cache'), 'HIT');
     assert.equal(calls.length, 0);
   });
 
-  it('upgrades a 502 into an error with guidance, not a stack trace', async () => {
+  it('upgrades a repeated 502 into a bilingual error with no-store, not a stack trace', async () => {
     upstreamHandler = () => new Response('boom', { status: 502 });
     const res = await call('/https://github.com/o/r/archive/main.zip');
     assert.equal(res.status, 502);
+    assert.equal(res.headers.get('cache-control'), 'no-store');
     const text = await res.text();
+    assert.match(text, /上游返回临时错误/);
     assert.doesNotMatch(text, /Error:/);
+    assert.equal(calls.length, 3);
+  });
+});
+
+describe('edge cache optimizations', () => {
+  it('shares cache entries across prefix and full-URL spellings', async () => {
+    upstreamHandler = () => new Response('hello', { headers: { etag: '"v1"' } });
+    const first = await call('/raw/o/r/main/a.js');
+    assert.equal(first.headers.get('x-proxy-cache'), 'MISS');
+    assert.equal(calls.length, 1);
+
+    const second = await call('/https://raw.githubusercontent.com/o/r/main/a.js');
+    assert.equal(second.headers.get('x-proxy-cache'), 'HIT');
+    assert.equal(await second.text(), 'hello');
+    assert.equal(calls.length, 0);
+  });
+
+  it('answers If-None-Match with 304 and HEAD from edge cache without hitting upstream', async () => {
+    upstreamHandler = () => new Response('hello', { headers: { etag: '"abc"' } });
+    await call('/raw/o/r/main/a.js');
+
+    const r304 = await call('/raw/o/r/main/a.js', { headers: { 'if-none-match': '"abc"' } });
+    assert.equal(r304.status, 304);
+    assert.equal(r304.headers.get('x-proxy-cache'), 'HIT');
+    assert.equal(calls.length, 0);
+
+    const head = await call('/raw/o/r/main/a.js', { method: 'HEAD' });
+    assert.equal(head.status, 200);
+    assert.equal(head.headers.get('x-proxy-cache'), 'HIT');
+    assert.equal(await head.text(), '');
+    assert.equal(calls.length, 0);
+  });
+
+  it('bypasses cached 200 for Range requests and streams upstream 206', async () => {
+    upstreamHandler = () => new Response('0123456789', { status: 200 });
+    await call('/https://github.com/o/r/releases/download/v1.0.0/app.bin');
+
+    upstreamHandler = () =>
+      new Response('0123', {
+        status: 206,
+        headers: { 'content-range': 'bytes 0-3/10' },
+      });
+    const partial = await call('/https://github.com/o/r/releases/download/v1.0.0/app.bin', {
+      headers: { range: 'bytes=0-3' },
+    });
+    assert.equal(partial.status, 206);
+    assert.equal(await partial.text(), '0123');
+    assert.equal(partial.headers.get('x-proxy-cache'), 'BYPASS');
+    assert.equal(calls.length, 1);
+  });
+});
+
+describe('rate limiting', () => {
+  it('enforces RATE_LIMITER on ordinary requests and exempts git/LFS', async () => {
+    const blockedEnv = { RATE_LIMITER: { async limit() { return { success: false }; } } };
+    const limited = await call('/raw/o/r/main/a.js', {}, blockedEnv);
+    assert.equal(limited.status, 429);
+    assert.equal(limited.headers.get('x-proxy-ratelimit'), 'limited');
+    assert.equal(calls.length, 0);
+
+    upstreamHandler = () => new Response('refs');
+    const gitOk = await call('/gh/o/r.git/info/refs?service=git-upload-pack', {}, blockedEnv);
+    assert.equal(gitOk.status, 200);
+    assert.equal(calls.length, 1);
   });
 });
 
@@ -181,7 +402,7 @@ describe('git smart http', () => {
     assert.equal(calls.length, 1);
   });
 
-  it('replays the POST body through a 307', async () => {
+  it('replays the POST body through a 307 and preserves non-Basic auth 400', async () => {
     let first = true;
     upstreamHandler = () => {
       if (first) {
@@ -202,6 +423,12 @@ describe('git smart http', () => {
       replayed instanceof ArrayBuffer ? new TextDecoder().decode(replayed) : replayed,
       'want abc',
     );
+
+    const badAuth = await call('/https://github.com/o/r.git/info/refs?service=git-upload-pack', {
+      headers: { authorization: 'Bearer not-basic' },
+    });
+    assert.equal(badAuth.status, 400);
+    assert.match(await badAuth.text(), /HTTP Basic/);
   });
 
   it('rejects receive-pack', async () => {
@@ -210,153 +437,124 @@ describe('git smart http', () => {
   });
 });
 
-describe('route prefixes', () => {
-  it('pins the host for /raw/', async () => {
+describe('route prefixes & lfs', () => {
+  it('pins /raw/, /gh/, /api/ and avoids doubling hosts', async () => {
     upstreamHandler = () => new Response('raw-body');
     const res = await call('/raw/o/r/main/a.js');
     assert.equal(res.status, 200);
     assert.equal(calls[0].url, 'https://raw.githubusercontent.com/o/r/main/a.js');
     assert.equal(res.headers.get('x-proxy-rule'), 'refresh');
-  });
 
-  it('pins github.com for /gh/ and keeps the path', async () => {
-    upstreamHandler = () => new Response('x');
-    await call('/gh/o/r/releases/download/v2/a.zip');
-    assert.equal(calls[0].url, 'https://github.com/o/r/releases/download/v2/a.zip');
-  });
+    await call('/gh/o/r/releases/download/v2.0.0/a.zip');
+    assert.equal(calls[0].url, 'https://github.com/o/r/releases/download/v2.0.0/a.zip');
 
-  it('pins api.github.com for /api/', async () => {
-    upstreamHandler = () => json({ ok: true });
-    await call('/api/repos/o/r?per_page=3');
-    assert.equal(calls[0].url, 'https://api.github.com/repos/o/r?per_page=3');
-  });
-
-  it('does not double a host the caller already wrote', async () => {
-    upstreamHandler = () => new Response('x');
     await call('/gh/github.com/o/r');
     assert.equal(calls[0].url, 'https://github.com/o/r');
   });
-});
 
-describe('lfs', () => {
-  it('forwards the batch POST with the caller body and auth', async () => {
+  it('forwards LFS batch POST with Content-Type, body and auth without retrying POST', async () => {
     upstreamHandler = () => json({ objects: [] });
-    const res = await call('/lfs/o/r.git/info/lfs/objects/batch', {
+    const payload = JSON.stringify({ operation: 'download', objects: [] });
+    const res = await call('/gh/o/r.git/info/lfs/objects/batch', {
       method: 'POST',
       headers: {
         'content-type': 'application/vnd.git-lfs+json',
         authorization: 'Basic dXNlcjp0b2tlbg==',
       },
-      body: JSON.stringify({ operation: 'download', objects: [] }),
+      body: payload,
     });
     assert.equal(res.status, 200);
-    assert.equal(calls[0].url, 'https://media.githubusercontent.com/o/r.git/info/lfs/objects/batch');
-    assert.equal(new Headers(calls[0].init.headers).get('authorization'), 'Basic dXNlcjp0b2tlbg==');
+    assert.equal(calls[0].url, 'https://github.com/o/r.git/info/lfs/objects/batch');
+    const sent = new Headers(calls[0].init.headers);
+    assert.equal(sent.get('content-type'), 'application/vnd.git-lfs+json');
+    assert.equal(sent.get('authorization'), 'Basic dXNlcjp0b2tlbg==');
+    assert.equal(new TextDecoder().decode(calls[0].init.body), payload);
     assert.equal(res.headers.get('x-proxy-rule'), 'lfs');
-    assert.match(res.headers.get('cache-control'), /no-store/);
+    assert.equal(res.headers.get('cache-control'), 'no-store');
   });
 
-  it('refuses an LFS upload', async () => {
-    const res = await call('/lfs/o/r.git/info/lfs/objects/abc', {
+  it('refuses LFS uploads and streams LFS downloads', async () => {
+    const put = await call('/lfs/o/r.git/info/lfs/objects/abc', {
       method: 'PUT',
       headers: { 'content-type': 'application/vnd.git-lfs+json' },
       body: 'bytes',
     });
-    assert.equal(res.status, 405);
+    assert.equal(put.status, 405);
     assert.equal(calls.length, 0);
-  });
 
-  it('streams an LFS object download', async () => {
     upstreamHandler = () => new Response('lfs-bytes');
-    const res = await call('/https://media.githubusercontent.com/media/o/r/main/big.bin');
-    assert.equal(res.status, 200);
-    assert.equal(await res.text(), 'lfs-bytes');
+    const dl = await call('/https://media.githubusercontent.com/media/o/r/main/big.bin');
+    assert.equal(dl.status, 200);
+    assert.equal(await dl.text(), 'lfs-bytes');
+    assert.equal(dl.headers.get('x-proxy-rule'), 'lfs');
   });
 });
 
-describe('deployment switches', () => {
-  it('answers /health without touching upstream', async () => {
-    const res = await call('/health');
-    assert.equal(res.status, 200);
-    assert.equal(res.headers.get('x-proxy-health'), 'ok');
-    assert.equal(calls.length, 0);
-  });
+describe('deployment switches & mask mode', () => {
+  const MASK_ENV = { MASK: 'nginx', BLOCK_UA: 'netcraft, AhrefsBot' };
 
-  it('reports stats as json', async () => {
-    const res = await call('/stats');
-    const body = JSON.parse(await res.text());
+  it('answers /health and /stats in relay mode', async () => {
+    const h = await call('/health');
+    assert.equal(h.status, 200);
+    assert.equal(h.headers.get('x-proxy-health'), 'ok');
+
+    const s = await call('/stats');
+    const body = JSON.parse(await s.text());
     assert.equal(typeof body.served, 'number');
     assert.equal(body.mode, 'relay');
     assert.equal(body.rateLimit, false);
   });
-});
 
-describe('mask mode', () => {
-  const MASK_ENV = { MASK: 'nginx', BLOCK_UA: 'netcraft, AhrefsBot' };
-
-  it('serves the nginx page for a blocked crawler instead of proxying', async () => {
-    upstreamHandler = () => new Response('should not be reached');
-    const res = await worker.fetch(
-      new Request('https://relay.example/https://github.com/o/r/archive/main.zip', {
-        headers: { 'user-agent': 'Mozilla/5.0 (compatible; NetcraftSurveyAgent/1.0)' },
-      }),
-      MASK_ENV,
-      CTX,
-    );
-    const html = await res.text();
-    assert.equal(res.status, 200);
-    assert.match(html, /Welcome to nginx!/);
-    assert.equal(calls.length, 0);
+  it('hides homepage, /stats, /favicon.ico, /robots.txt in MASK=nginx mode while keeping /health clean', async () => {
+    for (const p of ['/', '/index.html', '/stats', '/favicon.ico', '/robots.txt', '/unknown/path']) {
+      const res = await call(p, {}, MASK_ENV);
+      assert.equal(res.status, 200, `expected 200 nginx mask on ${p}`);
+      assert.match(await res.text(), /Welcome to nginx!/);
+    }
+    const health = await call('/health', {}, MASK_ENV);
+    assert.equal(health.status, 200);
+    assert.equal(health.headers.has('x-proxy-health'), false);
   });
 
-  it('still serves the proxy to a normal browser', async () => {
+  it('serves the nginx page for a blocked crawler and proxies normal browsers', async () => {
     upstreamHandler = () => new Response('file');
-    const res = await worker.fetch(
-      new Request('https://relay.example/https://raw.githubusercontent.com/o/r/main/a.js', {
-        headers: { 'user-agent': 'Mozilla/5.0 (X11; Linux x86_64) Firefox/131.0' },
-      }),
+    const blocked = await call(
+      '/https://github.com/o/r/archive/main.zip',
+      { headers: { 'user-agent': 'Mozilla/5.0 (compatible; NetcraftSurveyAgent/1.0)' } },
       MASK_ENV,
-      CTX,
     );
-    assert.equal(await res.text(), 'file');
+    assert.equal(blocked.status, 200);
+    assert.match(await blocked.text(), /Welcome to nginx!/);
+    assert.equal(calls.length, 0);
+
+    const ok = await call(
+      '/https://raw.githubusercontent.com/o/r/main/a.js',
+      { headers: { 'user-agent': 'Mozilla/5.0 (X11; Linux x86_64) Firefox/131.0' } },
+      MASK_ENV,
+    );
+    assert.equal(await ok.text(), 'file');
   });
 
-  it('redirects non-proxy paths when MASK302 is set', async () => {
-    const res = await worker.fetch(
-      new Request('https://relay.example/some/page', { headers: { 'user-agent': 'curl/8' } }),
-      { MASK302: 'https://example.com/' },
-      CTX,
-    );
-    assert.equal(res.status, 302);
-    assert.equal(res.headers.get('location'), 'https://example.com/');
-  });
-
-  it('reads BLOCK_UA from the inline config when env is empty', async () => {
-    const { readSettings, parseInlineConfig } = await import('../src/config.js');
-    const settings = readSettings({}, parseInlineConfig('BLOCK_UA=netcraft, git/'));
-    assert.deepEqual(settings.blockUa, ['netcraft', 'git/']);
-    assert.equal(settings.mode, 'relay');
+  it('redirects homepage and non-proxy paths when MASK302 is set', async () => {
+    const env302 = { MASK302: 'https://example.com/' };
+    for (const p of ['/', '/stats', '/some/page']) {
+      const res = await call(p, { headers: { 'user-agent': 'curl/8' } }, env302);
+      assert.equal(res.status, 302);
+      assert.equal(res.headers.get('location'), 'https://example.com/');
+    }
   });
 });
 
-describe('ALLOW_HOSTS (integration)', () => {
-  it('proxies a host added through env and refuses the same host without it', async () => {
+describe('ALLOW_HOSTS isolation (integration)', () => {
+  it('scopes ALLOW_HOSTS per env without leaking across environments', async () => {
     upstreamHandler = () => new Response('custom-bytes');
-    const env = { ALLOW_HOSTS: 'files.example.com' };
-    const ok = await worker.fetch(
-      new Request('https://relay.example/https://files.example.com/a/b.bin'),
-      env,
-      CTX,
-    );
+    const envWithHost = { ALLOW_HOSTS: 'files.example.com' };
+    const ok = await call('/https://files.example.com/a/b.bin', {}, envWithHost);
+    assert.equal(ok.status, 200);
     assert.equal(await ok.text(), 'custom-bytes');
 
-    // A fresh env object: registration is per-isolate and already happened for
-    // files.example.com above, which is the intended cache semantics.
-    const rejected = await worker.fetch(
-      new Request('https://relay.example/https://not-registered.example.com/a/b.bin'),
-      {},
-      CTX,
-    );
+    // A different env without ALLOW_HOSTS must NOT inherit files.example.com!
+    const rejected = await call('/https://files.example.com/a/b.bin', {}, {});
     assert.equal(rejected.status, 400);
   });
 });

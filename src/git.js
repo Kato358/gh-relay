@@ -36,7 +36,7 @@ export function classifyGit(method, target, search, headers) {
   const m = String(method || '').toUpperCase();
   const isLfs = (headers.get('content-type') || '').toLowerCase().includes('git-lfs');
   if (!target || target.host !== 'github.com') {
-    // LFS lives on media.githubusercontent.com, so a POST there is legitimate;
+    // LFS batch may target media.githubusercontent.com in some clients/prefixes;
     // classifyLfs decides whether it is allowed.
     if (m === 'POST' && !isLfs) return GIT_ROUTE.FORBIDDEN;
     return GIT_ROUTE.ORDINARY;
@@ -69,10 +69,10 @@ export function classifyGit(method, target, search, headers) {
 }
 
 /**
- * Git LFS: the client asks the proxy for an upload/download plan, then transfers
+ * Git LFS: the client asks the proxy for a download plan, then transfers
  * bytes against the URLs the plan returns. Batch must be forwarded with the
- * caller's body and credentials; uploads (`PUT`) are refused, because a shared
- * proxy must never accept writes.
+ * caller's body and credentials; uploads (`PUT` / non-batch `POST` / writes)
+ * are refused, because a shared proxy must never accept writes.
  *
  * @param {string} method
  * @param {{host: string, pathname: string}} target
@@ -83,17 +83,17 @@ export function classifyLfs(method, target, headers) {
   if (!target) return '';
   const m = String(method || '').toUpperCase();
   const path = target.pathname || '';
-  const isLfsPath = LFS_BATCH.test(path) || LFS_TRANSFER.test(path);
-  const lfsContentType = /lfs/i.test(headers.get('content-type') || '');
-  // Object bytes are plain GETs against the media host: no LFS header at all.
-  const mediaHost = target.host === LFS_HOST;
-  if (!isLfsPath && !mediaHost) return '';
-  if (!isLfsPath && !lfsContentType && !path.startsWith('/media/')) return '';
 
-  if (LFS_BATCH.test(path)) return m === 'POST' ? LFS_ROUTE.BATCH : LFS_ROUTE.FORBIDDEN;
-  if (m === 'PUT' || m === 'POST') return LFS_ROUTE.FORBIDDEN;
-  if (m === 'GET' || m === 'HEAD') return LFS_ROUTE.TRANSFER;
-  return LFS_ROUTE.TRANSFER;
+  if (LFS_BATCH.test(path)) {
+    return m === 'POST' ? LFS_ROUTE.BATCH : LFS_ROUTE.FORBIDDEN;
+  }
+
+  if (LFS_TRANSFER.test(path) || target.host === LFS_HOST) {
+    if (m === 'GET' || m === 'HEAD') return LFS_ROUTE.TRANSFER;
+    return LFS_ROUTE.FORBIDDEN;
+  }
+
+  return '';
 }
 
 /**
@@ -112,25 +112,28 @@ export const REDIRECT = Object.freeze({
 /**
  * Decide what to do with an upstream `Location` header.
  *
- * - A GitHub entry URL (github.com / api.github.com / …) is rewritten to a
- *   proxy path so the next hop stays inside the relay.
+ * - A GitHub entry/API URL is rewritten to a proxy path so the next hop stays
+ *   inside the relay.
  * - A signed asset URL (release-assets, objects, …) is followed inside the
  *   Worker: the signature never appears in the address bar and the client
  *   spends one round trip instead of two.
- * - Anything else is passed through untouched.
+ * - Anything else (foreign host, non-https, port, userinfo) is passed through
+ *   untouched and never fetched by the Worker.
  *
  * @param {string} location raw Location header
- * @param {{hostKind: (host: string) => string|null}} deps
+ * @param {{hostKind: (host: string) => string|null, baseUrl?: string|URL}} deps
  * @returns {{action: string, url: URL|null}}
  */
 export function redirectRule(location, deps) {
   let url;
   try {
-    url = new URL(location);
+    url = deps.baseUrl ? new URL(location, deps.baseUrl) : new URL(location);
   } catch {
     return { action: REDIRECT.PASS, url: null };
   }
-  if (url.protocol !== 'https:') return { action: REDIRECT.PASS, url: null };
+  if (url.protocol !== 'https:' || url.port || url.username || url.password) {
+    return { action: REDIRECT.PASS, url: null };
+  }
   const kind = deps.hostKind(url.hostname);
   if (kind === 'entry' || kind === 'api') return { action: REDIRECT.REWRITE, url };
   if (kind === 'asset') return { action: REDIRECT.FOLLOW, url };

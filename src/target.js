@@ -1,5 +1,7 @@
 // Target parsing: turn a request path into a validated upstream URL.
-// Pure functions only — no fetch, no globals.
+// Pure functions only — no fetch, no per-request global mutations.
+
+import { normalizeAllowedHost } from './config.js';
 
 /** Hosts a user may paste. Entry hosts return GitHub pages, asset hosts serve files. */
 export const HOSTS = Object.freeze({
@@ -16,13 +18,15 @@ export const HOSTS = Object.freeze({
   'github.githubassets.com': 'asset',
 });
 
+/** O(1), prototype-safe lookup map for built-in hosts. */
+const HOST_MAP = new Map(Object.entries(HOSTS));
+
 /** Hosts that may receive the caller's Authorization header. */
 const CREDENTIAL_HOSTS = new Set(['github.com', 'api.github.com']);
 
 /**
  * Route prefixes that pin a host, so `/raw/owner/repo/main/a.js` and
  * `/gh/github.com/...` work next to the canonical `/<full-url>` form.
- * `api` and `lfs` keep their full host so the existing parser sees it.
  */
 export const PREFIX_HOSTS = Object.freeze({
   gh: 'github.com',
@@ -33,6 +37,20 @@ export const PREFIX_HOSTS = Object.freeze({
 
 export const MAX_PATH_LENGTH = 4096;
 
+const PREFIX_RE = /^\/(gh|raw|api|lfs)\/(?=\S)/i;
+const LEADING_SLASHES_RE = /^\/+/;
+const SCHEME_ANY_RE = /^https?:/i;
+const SCHEME_COLLAPSE_RE = /^(https?):\/*/i;
+const SCHEME_UPGRADE_RE = /^(?:https?):\/+/i;
+const SCHEME_FULL_RE = /^https?:\/\//i;
+const HTTP_ONLY_RE = /^http:/i;
+const HTTPS_FULL_RE = /^https:\/\//i;
+
+// Legacy fallback set for callers/tests invoking `registerHosts()` directly.
+// The Worker itself passes request-scoped `settings.allowHostSet` to avoid
+// cross-environment state leaks within an isolate.
+const registeredExtraHosts = new Set();
+
 /**
  * Strip a known route prefix and resolve the host it pins.
  *
@@ -41,7 +59,7 @@ export const MAX_PATH_LENGTH = 4096;
  */
 export function applyPrefix(path) {
   const value = String(path || '');
-  const match = value.match(/^\/(gh|raw|api|lfs)\/(?=\S)/i);
+  const match = PREFIX_RE.exec(value);
   if (!match) return { path: value, host: null };
   const rest = value.slice(match[0].length);
   return { path: '/' + rest, host: PREFIX_HOSTS[match[1].toLowerCase()] };
@@ -49,29 +67,41 @@ export function applyPrefix(path) {
 
 /**
  * @param {string} hostname
+ * @param {Set<string>|string[]|null} [extraHosts] per-request ALLOW_HOSTS set
  * @returns {'entry'|'api'|'asset'|null}
  */
-export function hostKind(hostname) {
+export function hostKind(hostname, extraHosts = null) {
   const h = String(hostname || '').toLowerCase();
-  if (Object.prototype.hasOwnProperty.call(HOSTS, h)) return HOSTS[h];
+  if (!h) return null;
+  const builtIn = HOST_MAP.get(h);
+  if (builtIn) return builtIn;
   // ALLOW_HOSTS entries are treated as asset hosts: they serve bytes, never
   // GitHub pages, and never receive credentials.
-  if (h && extraHosts.has(h)) return 'asset';
+  if (extraHosts) {
+    if (extraHosts instanceof Set ? extraHosts.has(h) : extraHosts.includes(h)) {
+      return 'asset';
+    }
+    return null;
+  }
+  if (registeredExtraHosts.has(h)) return 'asset';
   return null;
 }
 
-const extraHosts = new Set();
-
 /**
- * Register hosts from `ALLOW_HOSTS`. Called once per isolate by the Worker.
+ * Legacy helper for standalone callers/tests that do not pass per-request extraHosts.
  * @param {string[]} hosts lowercase hostnames
  */
 export function registerHosts(hosts) {
   for (const host of hosts || []) {
-    const h = String(host || '').toLowerCase().trim();
-    if (h && /^[a-z0-9.-]+$/.test(h)) extraHosts.add(h);
+    const h = normalizeAllowedHost(host);
+    if (h) registeredExtraHosts.add(h);
   }
-  return extraHosts.size;
+  return registeredExtraHosts.size;
+}
+
+/** Clear any hosts added via `registerHosts` (useful in tests). */
+export function clearRegisteredHosts() {
+  registeredExtraHosts.clear();
 }
 
 /**
@@ -82,13 +112,12 @@ export function acceptsCredentials(hostname) {
   return CREDENTIAL_HOSTS.has(String(hostname || '').toLowerCase());
 }
 
-/** True when the caller already wrote `host/path` or `https://host/path`. */
-function authoredHost(rest) {
-  if (/^https:\/\//i.test(rest)) return true;
-  const lower = rest.toLowerCase();
-  const slash = lower.indexOf('/');
+/** True when the caller already wrote `host/path` or `http(s)://host/path`. */
+function authoredHost(rest, extraHosts) {
+  if (SCHEME_FULL_RE.test(rest)) return true;
+  const slash = rest.indexOf('/');
   if (slash <= 0) return false;
-  return Boolean(hostKind(lower.slice(0, slash)));
+  return Boolean(hostKind(rest.slice(0, slash), extraHosts));
 }
 
 /**
@@ -97,11 +126,11 @@ function authoredHost(rest) {
  * @param {string} path
  */
 export function normalizePath(path) {
-  const rest = String(path || '').replace(/^\/+/, '');
-  if (!/^https?:/i.test(rest)) return rest;
+  const rest = String(path || '').replace(LEADING_SLASHES_RE, '');
+  if (!SCHEME_ANY_RE.test(rest)) return rest;
   // Keep the scheme the caller wrote so `http:` is rejected, not silently
   // upgraded, and collapse Cloudflare's `//` trimming to exactly `//`.
-  return rest.replace(/^(https?):\/*/i, (_, scheme) => `${scheme.toLowerCase()}://`);
+  return rest.replace(SCHEME_COLLAPSE_RE, (_, scheme) => `${scheme.toLowerCase()}://`);
 }
 
 /**
@@ -109,8 +138,7 @@ export function normalizePath(path) {
  * Accepts two forms: `/https://host/...` and `/host/...`.
  *
  * @param {string} path request pathname (no query)
- * @param {{host?: string|null}} [options] host pinned by a route prefix; the
- *        path then omits the host and starts at its first segment
+ * @param {{host?: string|null, extraHosts?: Set<string>|string[]|null}} [options]
  * @returns {{ok: true, url: URL, host: string, kind: 'entry'|'api'|'asset', pathname: string, search: string}
  *          | {ok: false, reason: 'empty'|'too-long'|'bad-url'|'unsupported-host'|'userinfo'|'insecure'|'bad-port'}}
  */
@@ -122,17 +150,18 @@ export function parseTarget(path, options = {}) {
     return { ok: false, reason: 'too-long' };
   }
 
+  const extraHosts = options.extraHosts ?? null;
   let rest = normalizePath(path);
   if (!rest) return { ok: false, reason: 'empty' };
   if (options.host) {
-    // `/raw/owner/repo/main/a.js` → `raw.githubusercontent.com/owner/repo/main/a.js`.
+    // `/raw/owner/repo/main/a.js` -> `raw.githubusercontent.com/owner/repo/main/a.js`.
     // A pinned prefix never rewrites a host the caller already wrote in full.
-    if (!authoredHost(rest)) rest = `${options.host}/${rest}`;
+    if (!authoredHost(rest, extraHosts)) rest = `${options.host}/${rest}`;
   }
   // Check the scheme before any repair: prepending `https://` to `http://host`
   // would otherwise produce `https://http://host` and report the wrong reason.
-  if (/^http:/i.test(rest)) return { ok: false, reason: 'insecure' };
-  if (!/^https:\/\//i.test(rest)) rest = 'https://' + rest;
+  if (HTTP_ONLY_RE.test(rest)) return { ok: false, reason: 'insecure' };
+  if (!HTTPS_FULL_RE.test(rest)) rest = 'https://' + rest;
 
   let url;
   try {
@@ -149,7 +178,7 @@ export function parseTarget(path, options = {}) {
   // into logs and into the upstream request line.
   if (url.username || url.password) return { ok: false, reason: 'userinfo' };
 
-  const kind = hostKind(url.hostname);
+  const kind = hostKind(url.hostname, extraHosts);
   if (!kind) return { ok: false, reason: 'unsupported-host' };
   if (!url.pathname || url.pathname === '/') {
     return { ok: false, reason: 'unsupported-host' };
@@ -172,15 +201,23 @@ export function parseTarget(path, options = {}) {
  * such as `/favicon.ico` and `/robots.txt` and silently proxies 404s upstream.
  *
  * @param {string} value
+ * @param {{extraHosts?: Set<string>|string[]|null}} [options]
  * @returns {{ok: true, target: string}|{ok: false, reason: string}}
  */
-export function parsePastedUrl(value) {
+export function parsePastedUrl(value, options = {}) {
   const raw = String(value || '').trim();
   if (!raw) return { ok: false, reason: 'empty' };
   if (raw.length > MAX_PATH_LENGTH) return { ok: false, reason: 'too-long' };
 
-  let rest = raw.replace(/^(?:https?):\/+/i, 'https://');
-  if (!/^https:\/\//i.test(rest)) rest = 'https://' + rest.replace(/^\/+/, '');
+  const extraHosts = options.extraHosts ?? null;
+
+  // Support short prefixes like `/raw/owner/repo/main/a.js` when pasted.
+  const prefixed = raw.startsWith('/') ? applyPrefix(raw) : { path: raw, host: null };
+  let rest = prefixed.host
+    ? `${prefixed.host}${prefixed.path}`
+    : raw.replace(SCHEME_UPGRADE_RE, 'https://');
+
+  if (!HTTPS_FULL_RE.test(rest)) rest = 'https://' + rest.replace(LEADING_SLASHES_RE, '');
 
   let url;
   try {
@@ -188,9 +225,11 @@ export function parsePastedUrl(value) {
   } catch {
     return { ok: false, reason: 'bad-url' };
   }
+  if (url.protocol !== 'https:') return { ok: false, reason: 'insecure' };
+  if (url.port) return { ok: false, reason: 'bad-port' };
   if (url.username || url.password) return { ok: false, reason: 'userinfo' };
-  if (url.protocol !== 'https:' || url.port) return { ok: false, reason: 'insecure' };
-  if (!hostKind(url.hostname)) return { ok: false, reason: 'unsupported-host' };
+  if (!hostKind(url.hostname, extraHosts)) return { ok: false, reason: 'unsupported-host' };
+  if (!url.pathname || url.pathname === '/') return { ok: false, reason: 'missing-path' };
 
   url.hash = '';
   return { ok: true, target: url.href };
@@ -200,6 +239,7 @@ export const REASON_MESSAGES = Object.freeze({
   empty: '没有地址可以处理。粘贴一个 GitHub 链接。',
   'too-long': '地址太长了，超过 4096 个字符。',
   'bad-url': '这个地址无法解析。检查是否少了协议或域名拼写有误。',
+  'missing-path': '请粘贴完整的文件或仓库路径，而不仅是域名。',
   'unsupported-host': '这个主机不在支持范围内。',
   userinfo: '地址里不能包含用户名或密码。',
   insecure: '只支持 https 地址。',

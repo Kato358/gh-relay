@@ -1,4 +1,4 @@
-import { describe, it } from 'node:test';
+import { describe, it, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
@@ -7,9 +7,13 @@ import {
   hostKind,
   acceptsCredentials,
   normalizePath,
+  applyPrefix,
+  registerHosts,
+  clearRegisteredHosts,
 } from '../src/target.js';
 import { cachePolicy, upstreamHeaders, downstreamHeaders, isCacheable, cacheKey } from '../src/cache.js';
-import { classifyGit, redirectRule, isGitRoute, GIT_ROUTE, REDIRECT } from '../src/git.js';
+import { classifyGit, classifyLfs, redirectRule, isGitRoute, GIT_ROUTE, LFS_ROUTE, REDIRECT } from '../src/git.js';
+import { parseInlineConfig, readSettings, normalizeAllowedHost } from '../src/config.js';
 
 describe('parseTarget', () => {
   it('accepts the full-URL form', () => {
@@ -38,14 +42,16 @@ describe('parseTarget', () => {
     assert.deepEqual(parseTarget('/index.html'), { ok: false, reason: 'unsupported-host' });
   });
 
-  it('rejects embedded credentials', () => {
+  it('rejects embedded credentials and explicit ports', () => {
     assert.deepEqual(parseTarget('/https://user:pass@github.com/o/r'), { ok: false, reason: 'userinfo' });
     // `:443` is canonicalized away by the URL parser; only real ports survive.
     assert.deepEqual(parseTarget('/github.com:8443/o/r'), { ok: false, reason: 'bad-port' });
   });
 
-  it('rejects plain http', () => {
+  it('rejects plain http (including after a route prefix)', () => {
     assert.deepEqual(parseTarget('/http://github.com/o/r'), { ok: false, reason: 'insecure' });
+    const p = applyPrefix('/gh/http://github.com/o/r');
+    assert.deepEqual(parseTarget(p.path, { host: p.host }), { ok: false, reason: 'insecure' });
   });
 
   it('rejects overlong paths', () => {
@@ -72,6 +78,7 @@ describe('host tables', () => {
     assert.equal(hostKind('API.GitHub.com'), 'api');
     assert.equal(hostKind('release-assets.githubusercontent.com'), 'asset');
     assert.equal(hostKind('codeload.github.com'), 'asset');
+    assert.equal(hostKind('gist.github.com'), 'entry');
     assert.equal(hostKind('evil.com'), null);
     assert.equal(hostKind('constructor'), null);
     assert.equal(hostKind('__proto__'), null);
@@ -91,57 +98,90 @@ describe('host tables', () => {
 });
 
 describe('parsePastedUrl', () => {
-  it('accepts a bare github url', () => {
+  it('accepts a bare github url with a path', () => {
     assert.deepEqual(parsePastedUrl('github.com/o/r'), { ok: true, target: 'https://github.com/o/r' });
   });
 
-  it('accepts a full url', () => {
-    const r = parsePastedUrl('https://raw.githubusercontent.com/o/r/main/a.js');
-    assert.equal(r.ok, true);
+  it('accepts a full url and uppercase scheme', () => {
+    assert.equal(parsePastedUrl('https://raw.githubusercontent.com/o/r/main/a.js').ok, true);
+    assert.deepEqual(parsePastedUrl('HTTPS://github.com/o/r'), { ok: true, target: 'https://github.com/o/r' });
+  });
+
+  it('accepts pasted short prefix paths', () => {
+    assert.deepEqual(parsePastedUrl('/raw/o/r/main/a.js'), {
+      ok: true,
+      target: 'https://raw.githubusercontent.com/o/r/main/a.js',
+    });
+  });
+
+  it('refuses a bare host with no path', () => {
+    assert.deepEqual(parsePastedUrl('https://github.com'), { ok: false, reason: 'missing-path' });
+    assert.deepEqual(parsePastedUrl('github.com/'), { ok: false, reason: 'missing-path' });
+  });
+
+  it('reports bad-port distinctly from insecure', () => {
+    assert.deepEqual(parsePastedUrl('https://github.com:8443/o/r'), { ok: false, reason: 'bad-port' });
   });
 
   it('refuses bare owner/repo: ambiguity with /favicon.ico is real', () => {
-    const r = parsePastedUrl('owner/repo');
-    assert.equal(r.ok, false);
+    assert.equal(parsePastedUrl('owner/repo').ok, false);
   });
 
   it('refuses credentials', () => {
-    assert.equal(parsePastedUrl('https://u:p@github.com/o/r').ok, false);
-    assert.equal(parsePastedUrl('https://u:p@github.com/o/r').reason, 'userinfo');
+    assert.deepEqual(parsePastedUrl('https://u:p@github.com/o/r'), { ok: false, reason: 'userinfo' });
   });
 });
 
 describe('cachePolicy', () => {
-  it('marks tag-pinned release assets immutable', () => {
-    const p = cachePolicy('github.com', '/o/r/releases/download/v1.2.0/app.zip');
-    assert.equal(p.label, 'immutable');
-    assert.equal(p.edge, 31536000);
+  it('marks pinned semver release assets immutable and rolling tags refresh', () => {
+    const pinned = cachePolicy('github.com', '/o/r/releases/download/v1.2.0/app.zip');
+    assert.equal(pinned.label, 'immutable');
+    assert.equal(pinned.edge, 31536000);
+
+    assert.equal(cachePolicy('github.com', '/o/r/releases/download/latest/app.zip').label, 'refresh');
+    assert.equal(cachePolicy('github.com', '/o/r/releases/download/v1/app.zip').label, 'refresh');
+    assert.equal(cachePolicy('github.com', '/o/r/releases/download/v1.2.0-nightly/app.zip').label, 'refresh');
   });
 
-  it('keeps branch release assets short', () => {
-    const p = cachePolicy('github.com', '/o/r/releases/download/latest/app.zip');
-    assert.equal(p.label, 'refresh');
-  });
-
-  it('treats a SHA raw path as immutable and a branch as refresh', () => {
+  it('handles raw legacy and canonical refs/heads & refs/tags paths', () => {
     assert.equal(cachePolicy('raw.githubusercontent.com', '/o/r/' + 'a'.repeat(40) + '/x.js').label, 'immutable');
     assert.equal(cachePolicy('raw.githubusercontent.com', '/o/r/main/x.js').label, 'refresh');
+    assert.equal(cachePolicy('raw.githubusercontent.com', '/o/r/refs/heads/main/x.js').label, 'refresh');
+    assert.equal(cachePolicy('raw.githubusercontent.com', '/o/r/refs/heads/v1.0.0/x.js').label, 'refresh');
+    assert.equal(cachePolicy('raw.githubusercontent.com', '/o/r/refs/tags/v1.2.0/x.js').label, 'immutable');
   });
 
-  it('reads codeload refs', () => {
+  it('reads media.githubusercontent.com ref at the right segment index', () => {
+    assert.equal(cachePolicy('media.githubusercontent.com', '/media/o/r/main/big.bin').label, 'refresh');
+    assert.equal(
+      cachePolicy('media.githubusercontent.com', `/media/o/r/${'b'.repeat(40)}/big.bin`).label,
+      'immutable',
+    );
+  });
+
+  it('never marks refs/heads branches immutable on codeload or github archive', () => {
     assert.equal(cachePolicy('codeload.github.com', '/o/r/tar.gz/refs/tags/v1.0.0').label, 'immutable');
     assert.equal(cachePolicy('codeload.github.com', '/o/r/tar.gz/refs/heads/main').label, 'refresh');
-  });
+    assert.equal(cachePolicy('codeload.github.com', '/o/r/tar.gz/refs/heads/v1.0.0').label, 'refresh');
 
-  it('reads github archive refs', () => {
     assert.equal(cachePolicy('github.com', '/o/r/archive/refs/tags/v1.0.0.tar.gz').label, 'immutable');
+    assert.equal(cachePolicy('github.com', '/o/r/archive/refs/heads/v1.0.0.tar.gz').label, 'refresh');
     assert.equal(cachePolicy('github.com', '/o/r/archive/main.zip').label, 'refresh');
   });
 
-  it('never caches authenticated, git or HEAD traffic', () => {
+  it('caches anonymous api.github.com for 120s and bypasses authenticated api calls', () => {
+    const anon = cachePolicy('api.github.com', '/repos/o/r');
+    assert.equal(anon.label, 'api');
+    assert.equal(anon.edge, 120);
+    assert.equal(anon.swr, 60);
+    assert.equal(cachePolicy('api.github.com', '/repos/o/r', { authenticated: true }).label, 'bypass');
+  });
+
+  it('never caches authenticated, git, HEAD, or Range traffic', () => {
     assert.equal(cachePolicy('github.com', '/o/r/archive/v1.0.0.zip', { authenticated: true }).label, 'bypass');
     assert.equal(cachePolicy('github.com', '/o/r.git/info/refs', { git: true }).label, 'bypass');
     assert.equal(cachePolicy('github.com', '/o/r/archive/v1.0.0.zip', { method: 'HEAD' }).label, 'bypass');
+    assert.equal(cachePolicy('github.com', '/o/r/archive/v1.0.0.zip', { range: true }).label, 'bypass');
   });
 });
 
@@ -162,43 +202,58 @@ describe('headers', () => {
     assert.equal(out.get('accept-encoding'), 'identity');
   });
 
+  it('forwards content-type and content-encoding for LFS batch POSTs', () => {
+    const incoming = new Headers({
+      'content-type': 'application/vnd.git-lfs+json',
+      'content-encoding': 'gzip',
+    });
+    const out = upstreamHeaders(incoming, { lfsBatch: true });
+    assert.equal(out.get('content-type'), 'application/vnd.git-lfs+json');
+    assert.equal(out.get('content-encoding'), 'gzip');
+  });
+
   it('forwards authorization only when the caller allows it', () => {
     const incoming = new Headers({ authorization: 'Bearer t' });
     assert.equal(upstreamHeaders(incoming, { authenticated: true }).get('authorization'), 'Bearer t');
     assert.equal(upstreamHeaders(incoming).has('authorization'), false);
   });
 
-  it('sets a cache-control that matches the policy', () => {
+  it('sets cache-control matching policy on 200 and forces no-store on non-200', () => {
     const p = cachePolicy('github.com', '/o/r/releases/download/v1.0.0/a.zip');
-    const h = downstreamHeaders(new Headers({ 'content-type': 'application/zip' }), {
+    const ok = downstreamHeaders(new Headers({ 'content-type': 'application/zip' }), {
       policy: p,
       immutable: true,
+      status: 200,
     });
-    assert.match(h.get('cache-control'), /immutable/);
-    assert.match(h.get('cache-control'), /s-maxage=31536000/);
-    assert.equal(h.get('x-proxy-rule'), 'immutable');
+    assert.match(ok.get('cache-control'), /immutable/);
+    assert.match(ok.get('cache-control'), /s-maxage=31536000/);
+    assert.equal(ok.get('x-proxy-rule'), 'immutable');
+
+    for (const status of [404, 500, 502, 206, 302]) {
+      const err = downstreamHeaders(new Headers({ 'content-type': 'text/plain' }), {
+        policy: p,
+        immutable: true,
+        status,
+      });
+      assert.equal(err.get('cache-control'), 'no-store');
+    }
   });
 
-  it('strips CSP and request ids so the proxy does not ship a broken policy', () => {
+  it('strips set-cookie, CSP and request ids from downstream responses', () => {
     const h = downstreamHeaders(
       new Headers({
+        'set-cookie': '_gh_sess=abc; Path=/',
         'content-security-policy': "default-src 'none'",
         'x-github-request-id': 'ABC:123',
       }),
       { policy: cachePolicy('github.com', '/o/r'), immutable: false },
     );
+    assert.equal(h.has('set-cookie'), false);
     assert.equal(h.has('content-security-policy'), false);
     assert.equal(h.has('x-github-request-id'), false);
   });
 
-  it('keeps set-cookie out of the shared cache by refusing the write', () => {
-    const req = { method: 'GET', authenticated: false, git: false, range: false };
-    const policy = cachePolicy('github.com', '/o/r');
-    const res = new Response('x', { status: 200, headers: { 'set-cookie': 'a=1' } });
-    assert.equal(isCacheable(req, res, policy), false);
-  });
-
-  it('refuses to cache responses that carry set-cookie', () => {
+  it('refuses to cache responses that carry set-cookie, range, or non-200', () => {
     const req = { method: 'GET', authenticated: false, git: false, range: false };
     const policy = cachePolicy('github.com', '/o/r');
     assert.equal(isCacheable(req, new Response('x', { status: 200 }), policy), true);
@@ -258,19 +313,25 @@ describe('redirectRule', () => {
   it('rewrites entry redirects back into the proxy', () => {
     assert.equal(redirectRule('https://github.com/o/r/archive/main.zip', deps).action, REDIRECT.REWRITE);
   });
+  it('resolves relative Location headers against baseUrl', () => {
+    const r = redirectRule('/o/r/raw/main/a.js', { hostKind, baseUrl: 'https://github.com/o/r/blob/main/a.js' });
+    assert.equal(r.action, REDIRECT.REWRITE);
+    assert.equal(r.url.href, 'https://github.com/o/r/raw/main/a.js');
+  });
   it('follows signed asset redirects internally', () => {
     assert.equal(redirectRule('https://release-assets.githubusercontent.com/x?sig=1', deps).action, REDIRECT.FOLLOW);
   });
-  it('passes foreign and insecure redirects through', () => {
+  it('passes foreign, insecure, port, or userinfo redirects through', () => {
     assert.equal(redirectRule('https://evil.example/x', deps).action, REDIRECT.PASS);
     assert.equal(redirectRule('http://github.com/o/r', deps).action, REDIRECT.PASS);
+    assert.equal(redirectRule('https://github.com:8443/o/r', deps).action, REDIRECT.PASS);
+    assert.equal(redirectRule('https://u:p@github.com/o/r', deps).action, REDIRECT.PASS);
     assert.equal(redirectRule('not a url', deps).action, REDIRECT.PASS);
   });
 });
 
 describe('route prefixes (unit)', () => {
-  it('maps each prefix to its host and strips the prefix', async () => {
-    const { applyPrefix } = await import('../src/target.js');
+  it('maps each prefix to its host and strips the prefix', () => {
     assert.deepEqual(applyPrefix('/gh/o/r'), { path: '/o/r', host: 'github.com' });
     assert.deepEqual(applyPrefix('/raw/o/r/main/a.js'), { path: '/o/r/main/a.js', host: 'raw.githubusercontent.com' });
     assert.deepEqual(applyPrefix('/api/repos/o/r'), { path: '/repos/o/r', host: 'api.github.com' });
@@ -278,8 +339,7 @@ describe('route prefixes (unit)', () => {
     assert.deepEqual(applyPrefix('/https://github.com/o/r'), { path: '/https://github.com/o/r', host: null });
   });
 
-  it('parses a prefixed path without doubling the host', async () => {
-    const { applyPrefix } = await import('../src/target.js');
+  it('parses a prefixed path without doubling the host', () => {
     const a = applyPrefix('/raw/o/r/main/a.js');
     const b = parseTarget(a.path, { host: a.host });
     assert.equal(b.ok, true);
@@ -291,52 +351,75 @@ describe('route prefixes (unit)', () => {
 });
 
 describe('lfs classification (unit)', () => {
-  it('routes batch, transfer and uploads', async () => {
-    const { classifyLfs, LFS_ROUTE } = await import('../src/git.js');
+  it('routes batch, transfer and refuses uploads/writes', () => {
     const h = new Headers({ 'content-type': 'application/vnd.git-lfs+json' });
     assert.equal(classifyLfs('POST', { host: 'github.com', pathname: '/o/r.git/info/lfs/objects/batch' }, h), LFS_ROUTE.BATCH);
     assert.equal(classifyLfs('PUT', { host: 'media.githubusercontent.com', pathname: '/o/r.git/info/lfs/objects/abc' }, h), LFS_ROUTE.FORBIDDEN);
+    assert.equal(classifyLfs('DELETE', { host: 'media.githubusercontent.com', pathname: '/media/o/r/main/f.bin' }, new Headers()), LFS_ROUTE.FORBIDDEN);
     assert.equal(classifyLfs('GET', { host: 'media.githubusercontent.com', pathname: '/media/o/r/main/f.bin' }, new Headers()), LFS_ROUTE.TRANSFER);
+    assert.equal(classifyLfs('GET', { host: 'media.githubusercontent.com', pathname: '/o/r/abc' }, new Headers()), LFS_ROUTE.TRANSFER);
     assert.equal(classifyLfs('GET', { host: 'github.com', pathname: '/o/r' }, h), '');
   });
 });
 
 describe('settings (unit)', () => {
-  it('parses inline NAME=value lines with quotes and comments', async () => {
-    const { parseInlineConfig } = await import('../src/config.js');
+  it('parses inline NAME=value lines with quotes and comments', () => {
     const parsed = parseInlineConfig('# comment\nMASK="nginx"\n\nURL302 = https://a.b/\nnovalue');
     assert.deepEqual(parsed, { MASK: 'nginx', URL302: 'https://a.b/' });
   });
 
-  it('prefers env over inline values', async () => {
-    const { readSettings } = await import('../src/config.js');
+  it('prefers env over inline values', () => {
     const s = readSettings({ MASK: 'https://x.test/' }, { MASK: 'nginx' });
     assert.equal(s.mode, 'mask');
     assert.equal(s.maskUrl, 'https://x.test/');
   });
 
-  it('treats MASK302 as redirect mode and never as a mask page', async () => {
-    const { readSettings } = await import('../src/config.js');
+  it('ignores malformed MASK strings instead of crashing at fetch time', () => {
+    const s = readSettings({ MASK: 'not-a-url' });
+    assert.equal(s.mode, 'relay');
+    assert.equal(s.maskUrl, '');
+  });
+
+  it('treats MASK302 as redirect mode and never as a mask page', () => {
     const s = readSettings({ MASK: 'nginx', MASK302: 'https://t.me/x' });
     assert.equal(s.mode, 'redirect');
     assert.equal(s.redirectTo, 'https://t.me/x');
   });
+
+  it('validates ALLOW_HOSTS against IPs, localhost, and malformed labels', () => {
+    assert.equal(normalizeAllowedHost('files.example.com'), 'files.example.com');
+    assert.equal(normalizeAllowedHost('127.0.0.1'), null);
+    assert.equal(normalizeAllowedHost('localhost'), null);
+    assert.equal(normalizeAllowedHost('__proto__'), null);
+    assert.equal(normalizeAllowedHost('-bad.example.com'), null);
+    const s = readSettings({ ALLOW_HOSTS: 'files.example.com, 127.0.0.1, localhost' });
+    assert.deepEqual(s.allowHosts, ['files.example.com']);
+  });
 });
 
 describe('ALLOW_HOSTS (unit)', () => {
-  it('accepts registered hosts as asset hosts and rejects everything else', async () => {
-    const { registerHosts, parseTarget } = await import('../src/target.js');
-    registerHosts(['files.example.com', 'evil host', '__proto__']);
+  afterEach(() => clearRegisteredHosts());
+
+  it('accepts per-request extraHosts without mutating globals', () => {
+    const extraHosts = new Set(['scoped.example.com']);
+    const ok = parseTarget('/https://scoped.example.com/a/b.bin', { extraHosts });
+    assert.equal(ok.ok, true);
+    assert.equal(ok.kind, 'asset');
+    assert.equal(parseTarget('/https://scoped.example.com/a/b.bin').ok, false);
+  });
+
+  it('accepts registered hosts as asset hosts and rejects invalid ones', () => {
+    registerHosts(['files.example.com', 'evil host', '__proto__', '127.0.0.1']);
     const ok = parseTarget('/https://files.example.com/a/b.bin');
     assert.equal(ok.ok, true);
     assert.equal(ok.kind, 'asset');
     assert.equal(parseTarget('/https://evil host/a').ok, false);
     assert.equal(parseTarget('/https://__proto__/a').ok, false);
+    assert.equal(parseTarget('/https://127.0.0.1/a').ok, false);
     assert.equal(parseTarget('/https://other.example.com/a').ok, false);
   });
 
-  it('never sends credentials to an allowed custom host', async () => {
-    const { registerHosts, acceptsCredentials } = await import('../src/target.js');
+  it('never sends credentials to an allowed custom host', () => {
     registerHosts(['files.example.com']);
     assert.equal(acceptsCredentials('files.example.com'), false);
   });

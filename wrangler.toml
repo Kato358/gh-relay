@@ -4,7 +4,6 @@
 name = "gh-relay"
 main = "dist/worker.js"
 compatibility_date = "2026-09-01"
-compatibility_flags = ["nodejs_compat"]
 workers_dev = true
 preview_urls = true
 
@@ -13,11 +12,11 @@ enabled = true
 head_sampling_rate = 1
 
 # Wrangler deploys the prebuilt bundle. `npm run build` (esbuild) inlines the
-# two subset woff2 files as base64 so there is no runtime asset fetch and no
-# binary-module edge case. `npm run deploy` runs the build first.
+# subset display woff2, binary favicon.ico, and minified homepage CSS/JS so
+# there is no runtime asset fetch and no binary-module edge case.
 
 # Optional per-IP rate limiting. Create the binding in the dashboard
-# (Workers → your worker → Settings → Bindings → Rate Limiting) and name it
+# (Workers -> your worker -> Settings -> Bindings -> Rate Limiting) and name it
 # RATE_LIMITER. Without it the Worker serves every request normally; the
 # binding is never required for a working deployment.
 # [[ratelimits]]

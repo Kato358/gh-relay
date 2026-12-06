@@ -1,22 +1,17 @@
-"""Build the two woff2 assets used by the homepage.
+"""Build the display woff2 subset used by the homepage headline.
 
 Source: 文风字体 (Windfonts) — a mainland-China font CDN that ships each family
-as pre-split, `unicode-range`-addressed woff2 shards. We pull the shards we
-need from `cn.windfonts.com` and repack the glyphs the page prints into two
-small files. That keeps both the build and the runtime inside China: no
-fonts.googleapis.com, no raw.githubusercontent.com.
-
-Families:
-    display  Alibaba PuHuiTi  Heavy   headline glyphs only
-    mono     Martian Mono     Medium  printable ASCII
+as pre-split, `unicode-range`-addressed woff2 shards. We pull only the shards
+needed for the headline glyphs from `cn.windfonts.com` and repack them into one
+tiny file (`assets/display.woff2`). Code and URL inputs use the native system
+monospace stack so no third-party mono font is bundled.
 
 Refresh when the headline changes:
 
     npm run fonts
 
-Outputs:
+Output:
     assets/display.woff2
-    assets/mono.woff2
 """
 
 from __future__ import annotations
@@ -38,26 +33,13 @@ COPY = ROOT / "src" / "home-copy.js"
 
 CDN = "https://cn.windfonts.com/fonts-packages"
 
-FACES = {
-    "display": {
-        "package": "Albbpht/Heavy/full",
-        "out": "display.woff2",
-        "ps_name": "HeadlineSerif-Bold",
-        "family": "Headline Serif",
-        "weight": 700,
-        "kind": "headline",
-    },
-    "mono": {
-        "package": "Albbpht/Heavy/full",
-        "out": "mono.woff2",
-        "ps_name": "TextMono-Medium",
-        "family": "Text Mono",
-        "weight": 500,
-        "kind": "ascii",
-    },
+DISPLAY_FACE = {
+    "package": "Albbpht/Heavy/full",
+    "out": "display.woff2",
+    "ps_name": "Headline-Bold",
+    "family": "Headline",
+    "weight": 700,
 }
-
-ASCII = [chr(c) for c in range(0x20, 0x7F)]
 
 
 def headline() -> str:
@@ -188,13 +170,12 @@ def main() -> int:
     ASSETS.mkdir(exist_ok=True)
     head = list(dict.fromkeys(headline()))
     print(f"headline: {len(head)} unique characters")
-    build("display", FACES["display"], head)
-    build("mono", FACES["mono"], ASCII)
+    build("display", DISPLAY_FACE, head)
 
-    total = sum(p.stat().st_size for p in ASSETS.glob("*.woff2"))
-    print(f"fonts total {total / 1024:.1f} KB")
-    if total > 25 * 1024:
-        raise SystemExit("font budget exceeded: 25 KB")
+    size = (ASSETS / DISPLAY_FACE["out"]).stat().st_size
+    print(f"fonts total {size / 1024:.1f} KB")
+    if size > 15 * 1024:
+        raise SystemExit("font budget exceeded: 15 KB")
     return 0
 
 

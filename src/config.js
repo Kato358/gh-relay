@@ -3,16 +3,45 @@
 
 /**
  * @typedef {Object} Settings
- * @property {string} mode       'relay' | 'mask' | 'redirect'
- * @property {string} maskUrl    page served for non-proxy paths in mask mode
- * @property {string} maskNginx  true when MASK=nginx
- * @property {string} redirectTo target for `MASK302`
- * @property {string[]} blockUa  substrings (lowercase) that get the mask page
- * @property {boolean} rateLimit binding present
- * @property {string[]} allowHosts extra hosts appended to the default table
+ * @property {'relay'|'mask'|'redirect'} mode
+ * @property {string} maskUrl              page served for non-proxy paths in mask mode
+ * @property {boolean} maskNginx           true when MASK=nginx
+ * @property {string} redirectTo           target for `MASK302`
+ * @property {string[]} blockUa            substrings (lowercase) that get the mask page
+ * @property {boolean} rateLimit           RATE_LIMITER binding present
+ * @property {string[]} allowHosts         validated extra hosts (sorted, deduplicated)
+ * @property {Set<string>} allowHostSet    O(1) lookup set for extra hosts
+ * @property {string} allowHostsKey        stable cache key for allowHosts
  */
 
 const UA_LIMIT = 64;
+const IPV4_RE = /^\d+(?:\.\d+){3}$/;
+const HOSTNAME_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/;
+
+/**
+ * Validate an admin-supplied hostname for `ALLOW_HOSTS`.
+ * Rejects IPv4 literals, bare labels (e.g. `localhost`), prototype keys, and
+ * malformed DNS labels.
+ *
+ * @param {string} value
+ * @returns {string|null} normalized lowercase hostname or null
+ */
+export function normalizeAllowedHost(value) {
+  const h = String(value || '').toLowerCase().trim();
+  if (!h || h.length > 253) return null;
+  if (IPV4_RE.test(h) || !HOSTNAME_RE.test(h)) return null;
+  return h;
+}
+
+function isValidHttpUrl(value) {
+  if (!value || !/^https?:\/\//i.test(value)) return false;
+  try {
+    const u = new URL(value);
+    return u.protocol === 'http:' || u.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
 
 /**
  * Parse `NAME=value` pairs pasted into the Worker editor. A one-file deployment
@@ -49,12 +78,22 @@ export function readSettings(env, inline = {}) {
 
   const mask = get('MASK');
   const redirectTo = get('MASK302') || get('URL302');
-  const maskUrl = get('URL');
 
   let mode = 'relay';
-  if (redirectTo && /^https?:\/\//i.test(redirectTo)) mode = 'redirect';
-  else if (mask && mask.toLowerCase() !== 'nginx') mode = 'mask';
-  else if (mask.toLowerCase() === 'nginx' || maskUrl.toLowerCase() === 'nginx') mode = 'mask';
+  let maskNginx = false;
+  let maskUrl = '';
+  let resolvedRedirect = '';
+
+  if (isValidHttpUrl(redirectTo)) {
+    mode = 'redirect';
+    resolvedRedirect = redirectTo;
+  } else if (mask.toLowerCase() === 'nginx') {
+    mode = 'mask';
+    maskNginx = true;
+  } else if (isValidHttpUrl(mask)) {
+    mode = 'mask';
+    maskUrl = mask;
+  }
 
   // Commas and/or whitespace separate entries; values may contain `/` and `-`
   // (e.g. `AhrefsBot`, `git/`), so only those two characters split.
@@ -64,17 +103,23 @@ export function readSettings(env, inline = {}) {
     .filter(Boolean)
     .slice(0, UA_LIMIT);
 
+  const allowHostSet = new Set();
+  for (const raw of get('ALLOW_HOSTS').split(/[,\s]+/)) {
+    const host = normalizeAllowedHost(raw);
+    if (host) allowHostSet.add(host);
+  }
+  const allowHosts = [...allowHostSet].sort();
+
   return {
     mode,
-    maskUrl: mode === 'mask' && mask && mask.toLowerCase() !== 'nginx' ? mask : maskUrl,
-    maskNginx: mask.toLowerCase() === 'nginx' || maskUrl.toLowerCase() === 'nginx',
-    redirectTo: mode === 'redirect' ? redirectTo : '',
+    maskUrl,
+    maskNginx,
+    redirectTo: resolvedRedirect,
     blockUa,
     rateLimit: Boolean(e.RATE_LIMITER),
-    allowHosts: get('ALLOW_HOSTS')
-      .split(/[,\s]+/)
-      .map((v) => v.toLowerCase())
-      .filter(Boolean),
+    allowHosts,
+    allowHostSet,
+    allowHostsKey: allowHosts.join(','),
   };
 }
 
@@ -82,7 +127,11 @@ export function readSettings(env, inline = {}) {
 export function isBlockedUa(request, settings) {
   if (!settings.blockUa.length) return false;
   const ua = (request.headers.get('user-agent') || '').toLowerCase();
-  return settings.blockUa.some((needle) => ua.includes(needle));
+  if (!ua) return false;
+  for (let i = 0; i < settings.blockUa.length; i++) {
+    if (ua.includes(settings.blockUa[i])) return true;
+  }
+  return false;
 }
 
 export const NGINX_PAGE = `<!DOCTYPE html>
